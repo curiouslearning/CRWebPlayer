@@ -7,7 +7,12 @@ import { FirebaseAnalyticsManager } from "./src/Analytics/Firebase/FirebaseManag
 import { appName, appVersion, campaignId, campaignSource, crUserId } from "./src/common";
 import { BookLoader, CrBookLoader } from "./src/Books/BookLoader";
 import { GdlBookLoader } from "./src/Books/GdlBookLoader";
-import { handleLoadingMessage, resetDownloadSessionStart } from "./src/Caching/DownloadProgress";
+import {
+  handleLoadingMessage,
+  isBookDownloaded,
+  needsDownload,
+  resetDownloadSessionStart,
+} from "./src/Caching/DownloadProgress";
 
 // const channel = new BroadcastChannel("my-channel");
 
@@ -95,8 +100,9 @@ export class App {
 
       try {
         await navigator.serviceWorker.ready;
-        if (localStorage.getItem(book.bookName) == null && navigator.onLine) {
-          loadingScreen!.style.display = "flex";
+        if (needsDownload(book.bookName)) {
+          // A book that's already downloaded is only being checked, in the background.
+          loadingScreen!.style.display = isBookDownloaded(book.bookName) ? "none" : "flex";
           this.broadcastChannel.postMessage({
             command: "Cache",
             data: {

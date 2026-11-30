@@ -6,12 +6,15 @@
 // localStorage or the window.Android bridge.
 import { FirebaseAnalyticsManager } from "../Analytics/Firebase/FirebaseManager";
 import { appName, appVersion, crUserId } from "../common";
+import { CachingProgressData } from "./messages";
 
 let sessionStartTime: Date = new Date(); // Initialize at module load for both CR and GDL books
-let logged25PercentDownload: boolean = false;
-let logged50PercentDownload: boolean = false;
-let logged75PercentDownload: boolean = false;
-let logged100PercentDownload: boolean = false;
+
+const MILESTONES: [number, string][] = [
+  [25, "download_25"],
+  [50, "download_50"],
+  [75, "download_75"],
+];
 
 /**
  * Restart the clock that download events report as ms_since_session_start.
@@ -21,48 +24,93 @@ export function resetDownloadSessionStart(): void {
   sessionStartTime = new Date();
 }
 
+// Per-book localStorage keys, next to the existing `localStorage[bookName]` "downloaded" flag.
+
+/**
+ * Set once a service worker that never stores error responses has checked every file of the
+ * book. Books downloaded by older versions don't have it, so they get one background check
+ * that replaces any error responses those versions cached.
+ */
+function verifiedKey(bookName: string): string {
+  return bookName + ":verified";
+}
+
+/** The highest download milestone (25/50/75) already logged for a book that isn't downloaded yet. */
+function loggedMilestoneKey(bookName: string): string {
+  return bookName + ":loggedMilestone";
+}
+
+/** Whether the book is marked as downloaded (readable offline). */
+export function isBookDownloaded(bookName: string): boolean {
+  return localStorage.getItem(bookName) !== null;
+}
+
+/**
+ * Whether to ask the service worker to download this book now: we're online and the book is
+ * not fully downloaded yet, or was downloaded by an older version and hasn't been checked since.
+ * The service worker skips files it already has, so this only fetches what's missing or broken
+ * (plus content.json/js/css).
+ */
+export function needsDownload(bookName: string): boolean {
+  return navigator.onLine && (!isBookDownloaded(bookName) || localStorage.getItem(verifiedKey(bookName)) === null);
+}
+
+/**
+ * Log the download milestones this progress has reached that haven't been logged yet for the
+ * book, across attempts: a resumed download only logs milestones the earlier attempts didn't.
+ * A downloaded book being checked or retried in the background logs none.
+ */
+function logNewMilestones(bookName: string, progressValue: number): void {
+  if (isBookDownloaded(bookName)) {
+    return;
+  }
+  const alreadyLogged = Number(localStorage.getItem(loggedMilestoneKey(bookName))) || 0;
+  for (const [milestone, eventName] of MILESTONES) {
+    if (progressValue >= milestone && alreadyLogged < milestone) {
+      localStorage.setItem(loggedMilestoneKey(bookName), String(milestone));
+      logDownloadProgressWithPayloadToFirebase(eventName, bookName);
+    }
+  }
+}
+
 /**
  * Handle a "CachingProgress" message from the service worker.
  * @param event The BroadcastChannel message event
  * @param progressValue The download progress, 0-100
  */
-export function handleLoadingMessage(event: any, progressValue: any): void {
+export function handleLoadingMessage(event: { data: { data: CachingProgressData } }, progressValue: number): void {
+  const data = event.data.data;
+  const bookName = data.bookName;
+
   let progressBar = document.getElementById("progressBar");
   if (progressValue < 100) {
     progressBar!.style.width = progressValue + "%";
   }
 
-  if (progressValue >= 25 && !logged25PercentDownload) {
-    logged25PercentDownload = true;
-    logDownloadProgressWithPayloadToFirebase("download_25", event.data.data.bookName);
-  }
-
-  if (progressValue >= 50 && !logged50PercentDownload) {
-    logged50PercentDownload = true;
-    logDownloadProgressWithPayloadToFirebase("download_50", event.data.data.bookName);
-  }
-
-  if (progressValue >= 75 && !logged75PercentDownload) {
-    logged75PercentDownload = true;
-    logDownloadProgressWithPayloadToFirebase("download_75", event.data.data.bookName);
-  }
+  logNewMilestones(bookName, progressValue);
 
   if (progressValue >= 100) {
     document.getElementById("loadingScreen")!.style.display = "none";
     // Only mark the book as downloaded if the service worker saved every file. Otherwise
     // leave the flag unset so the next online open downloads the book again.
-    if (event.data.data.complete === true) {
-      if (!logged100PercentDownload) {
-        logged100PercentDownload = true;
-        logDownloadProgressWithPayloadToFirebase("download_completed", event.data.data.bookName);
+    // Older service workers never send `complete`; keep their behaviour (mark it downloaded).
+    if (data.complete !== false) {
+      // A background check or retry of an already-downloaded book is not a new completed download.
+      if (!isBookDownloaded(bookName)) {
+        logDownloadProgressWithPayloadToFirebase("download_completed", bookName);
       }
-      localStorage.setItem(event.data.data.bookName, "true");
+      localStorage.setItem(bookName, "true");
+      localStorage.removeItem(loggedMilestoneKey(bookName));
+      if (data.complete === true) {
+        // Only a current service worker has checked for cached error responses.
+        localStorage.setItem(verifiedKey(bookName), "true");
+      }
     } else {
       console.warn(
-        `Book "${event.data.data.bookName}" download incomplete (${event.data.data.failedCount ?? "unknown"} file(s) failed); will retry on next online open`
+        `Book "${bookName}" download incomplete (${data.failedCount ?? "unknown"} file(s) failed); will retry on next online open`
       );
     }
-    readLanguageDataFromCacheAndNotifyAndroidApp(event.data.data.bookName);
+    readLanguageDataFromCacheAndNotifyAndroidApp(bookName);
   }
 }
 
@@ -90,9 +138,8 @@ export function readLanguageDataFromCacheAndNotifyAndroidApp(bookName: string) {
   try {
     //@ts-ignore
     if (window.Android) {
-      let isContentCached: boolean = localStorage.getItem(bookName) !== null;
       //@ts-ignore
-      window.Android.cachedStatus(isContentCached);
+      window.Android.cachedStatus(isBookDownloaded(bookName));
     }
   } catch (error) {
     console.error("Error notifying Android bridge of cached status:", error);

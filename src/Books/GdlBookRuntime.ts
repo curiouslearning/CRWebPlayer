@@ -1,6 +1,11 @@
 import { registerServiceWorkerUpdates } from "@curiouslearning/sw";
 import { FirebaseAnalyticsManager } from "../Analytics/Firebase/FirebaseManager";
-import { handleLoadingMessage, readLanguageDataFromCacheAndNotifyAndroidApp } from "../Caching/DownloadProgress";
+import {
+  handleLoadingMessage,
+  isBookDownloaded,
+  needsDownload,
+  readLanguageDataFromCacheAndNotifyAndroidApp,
+} from "../Caching/DownloadProgress";
 import { appName, appVersion, campaignId, campaignSource, crUserId } from "../common";
 
 const gdlBroadcastChannel = new BroadcastChannel("cr-message-channel");
@@ -34,7 +39,7 @@ async function registerServiceWorkerForGdl(config: {
       new Promise<void>((resolve) => setTimeout(resolve, 1500)),
     ]);
 
-    if (localStorage.getItem(config.bookName) == null && navigator.onLine) {
+    if (needsDownload(config.bookName)) {
       console.log("GDL: Starting asset caching for " + config.bookName);
       gdlBroadcastChannel.postMessage({
         command: "Cache",
@@ -470,7 +475,7 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
   // Only show the loading screen if we're actually about to cache this book now.
   // If it's already cached, or we're offline with nothing to cache, no "CachingProgress"
   // event will ever arrive to dismiss it, so hide it immediately in those cases instead.
-  const isCached = localStorage.getItem(bookName) !== null;
+  const isCached = isBookDownloaded(bookName);
   const willCacheNow = !isCached && navigator.onLine;
   if (loadingScreen) {
     loadingScreen.style.display = willCacheNow ? "flex" : "none";

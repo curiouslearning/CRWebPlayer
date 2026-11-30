@@ -5,6 +5,7 @@ declare const self: ServiceWorkerGlobalScope & typeof globalThis & {
 
 import { precacheAndRoute } from 'workbox-precaching';
 import { registerUpdateNotifier, cacheUrlsWithProgress } from '@curiouslearning/sw';
+import type { CachingProgressData } from './src/Caching/messages';
 
 precacheAndRoute(self.__WB_MANIFEST, {
   ignoreURLParametersMatching: [/^book/, /^cr_user_id/],
@@ -23,16 +24,42 @@ const ASSET_REGEX = /\.(png|jpe?g|webp|gif|svg|mp3|wav|ogg|m4a|lottie)$/i;
 channel.addEventListener("message", async function (event) {
   if (event.data.command === "Cache") {
     console.log("Caching request received in the service worker with data: ", event.data);
-    const data = event.data.data;
-
-    // Route to appropriate caching logic based on book type / prefix
-    if (data && (data.type === "gdl" || (data.bookName && data.bookName.startsWith("gdl-")))) {
-      cacheGdlBookAssets(data);
-    } else {
-      cacheTheBookJSONAndImages(data);
-    }
+    handleCacheRequest(event.data.data);
   }
 });
+
+let cachingInProgress = false;
+let queuedCacheRequest: any = null;
+
+/**
+ * Runs one download at a time. A request that arrives while a download is running (e.g. another
+ * book opened meanwhile) is queued and run afterwards instead of being dropped; if several
+ * arrive, only the latest is kept, since each one re-checks every file of its book anyway.
+ */
+async function handleCacheRequest(data: any) {
+  if (cachingInProgress) {
+    queuedCacheRequest = data;
+    return;
+  }
+  cachingInProgress = true;
+  try {
+    let next = data;
+    while (next) {
+      queuedCacheRequest = null;
+      // Route to appropriate caching logic based on book type / prefix
+      if (next && (next.type === "gdl" || (next.bookName && next.bookName.startsWith("gdl-")))) {
+        await cacheGdlBookAssets(next);
+      } else {
+        await cacheTheBookJSONAndImages(next);
+      }
+      next = queuedCacheRequest;
+    }
+  } catch (error) {
+    console.error("Error while handling a cache request:", error);
+  } finally {
+    cachingInProgress = false;
+  }
+}
 
 // Install and Activate are handled automatically by workbox + registerUpdateNotifier
 
@@ -47,7 +74,10 @@ self.addEventListener("install", (event) => {
 self.addEventListener("fetch", (event) => {
   event.respondWith(
     caches.match(event.request).then(function (response) {
-      if (response) {
+      // Never serve an HTTP error response (404, 503, ...) that an older version of this service
+      // worker cached; go to the network instead. The page's one-time check of books downloaded
+      // by older versions (`:verified` in DownloadProgress.ts) replaces those cache entries.
+      if (response && (response.ok || response.type === "opaque")) {
         return response;
       }
       return fetch(event.request).catch(error => {
@@ -57,8 +87,6 @@ self.addEventListener("fetch", (event) => {
     })
   );
 });
-
-let cachingInProgress = false;
 
 async function cacheTheBookJSONAndImages(data: any) {
   console.log("Caching the book JSON and images");
@@ -90,14 +118,9 @@ async function cacheTheBookJSONAndImages(data: any) {
 
   console.log("Book audio files: ", bookAudioAndImageFiles);
 
-  if (!cachingInProgress) {
-    cachingInProgress = true;
-    try {
-      await cacheBookAssets(bookData, bookAudioAndImageFiles);
-    } finally {
-      cachingInProgress = false;
-    }
-  }
+  // content.json is not re-downloaded on a retry: the page built this file list from the cached
+  // copy, so a newer one would reference files this download never fetches.
+  await cacheBookAssets(bookData.bookName, bookAudioAndImageFiles, { required: [data.contentFile] });
 }
 
 /**
@@ -266,13 +289,16 @@ async function cacheGdlBookAssets(data: any) {
   // Cache the dotlottie WASM needed for Lottie animations to work offline.
   // The gdlplayer loads this from CDN; we must pre-cache it here.
   const DOTLOTTIE_VERSION = "0.44.0";
-  assetsSet.add(`https://cdn.jsdelivr.net/npm/@lottiefiles/dotlottie-web@${DOTLOTTIE_VERSION}/dist/dotlottie-player.wasm`);
+  const lottieWasmUrl = `https://cdn.jsdelivr.net/npm/@lottiefiles/dotlottie-web@${DOTLOTTIE_VERSION}/dist/dotlottie-player.wasm`;
+  assetsSet.add(lottieWasmUrl);
 
   // Cache the Quicksand font expected at the root by gdlplayer.umd.js.
   // The player injects: @font-face { src: url("/Quicksand-Bold.ttf") }
   assetsSet.add("/Quicksand-Bold.ttf");
 
-  // Try to fetch and inspect the GDL content.json for additional assets
+  // Try to fetch and inspect the GDL content.json for additional assets. Without it the asset
+  // list holds only the core files, so the download must not be reported as complete.
+  let assetListIncomplete = !contentFile;
   if (contentFile) {
     try {
       const response = await fetch(contentFile);
@@ -283,9 +309,11 @@ async function cacheGdlBookAssets(data: any) {
         console.log("Found " + assetsSet.size + " total assets after parsing content.json");
       } else {
         console.log("Failed to fetch GDL content.json", response.status);
+        assetListIncomplete = true;
       }
     } catch (error) {
       console.log("Error while fetching GDL content.json", error);
+      assetListIncomplete = true;
     }
   }
 
@@ -322,14 +350,12 @@ async function cacheGdlBookAssets(data: any) {
 
   console.log("GDL assets to cache (" + assetArray.length + " total, filtered from " + assetsSet.size + "): ", assetArray);
 
-  if (!cachingInProgress) {
-    cachingInProgress = true;
-    try {
-      await cacheBookAssets({ bookName: bookName }, assetArray);
-    } finally {
-      cachingInProgress = false;
-    }
-  }
+  const playerFiles = [contentFile, basePath + "my-lib-style.css", basePath + "gdlplayer.umd.js"].filter(Boolean);
+  await cacheBookAssets(bookName, assetArray, {
+    assetListIncomplete,
+    alwaysRefetch: playerFiles,
+    required: [...playerFiles, lottieWasmUrl],
+  });
 }
 
 class HttpStatusError extends Error {
@@ -347,60 +373,56 @@ class HttpStatusError extends Error {
 const PERMANENTLY_MISSING_STATUSES = [403, 404, 410];
 
 /**
- * Wraps a Cache so that put() rejects HTTP error responses (404, 503, ...) instead of
- * storing them. cacheUrlsWithProgress stores whatever fetch() returns, so without this an
- * error page would be saved in place of the asset and served forever after.
- * A rejected put() surfaces through cacheUrlsWithProgress's onItemError like a network failure.
+ * A stand-in Cache for cacheUrlsWithProgress whose put() rejects HTTP error responses
+ * (404, 503, ...) instead of storing them. The helper stores whatever fetch() returns, so
+ * without this an error page would be saved in place of the asset. A rejected put() surfaces
+ * through the helper's onItemError like a network failure.
+ * cacheUrlsWithProgress (@curiouslearning/sw 1.x) only ever calls put(), so that's all this implements.
  */
 function rejectingErrorResponses(cache: Cache): Cache {
-  return new Proxy(cache, {
-    get(target, prop) {
-      if (prop === "put") {
-        return async (request: RequestInfo | URL, response: Response) => {
-          if (!response.ok) {
-            // Drop an error response saved by an earlier (pre-fix) download, but keep a good copy.
-            const existing = await target.match(request);
-            if (existing && !existing.ok) {
-              await target.delete(request);
-            }
-            throw new HttpStatusError(response.status, String(request));
-          }
-          return target.put(request, response);
-        };
-      }
-      const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
+  const put = async (request: RequestInfo | URL, response: Response) => {
+    if (!response.ok) {
+      throw new HttpStatusError(response.status, String(request));
+    }
+    return cache.put(request, response);
+  };
+  return { put } as unknown as Cache;
 }
 
-async function postCachingProgress(data: { progress: number; bookName: string; complete?: boolean; failedCount?: number }) {
+async function postCachingProgress(data: CachingProgressData) {
   const clients = await self.clients.matchAll();
   if (clients.length > 0) {
     channel.postMessage({ command: "CachingProgress", data });
   }
 }
 
-/**
- * Files that are always downloaded again, even if a copy is already cached: the book's
- * content.json and the GDL player's script/stylesheet. They keep their name when a book or
- * the player is updated, so reusing a copy left by an earlier, interrupted attempt could mix
- * an old content.json or player with new assets.
- */
-function alwaysRefetch(url: string): boolean {
-  return /(^|\/)content\.json$|\.(js|css)$/i.test(url);
+interface CacheBookOptions {
+  /** The file list couldn't be fully built (e.g. GDL content.json failed), so never report complete. */
+  assetListIncomplete?: boolean;
+  /**
+   * Downloaded again even if a copy is already cached, because they keep their name when the
+   * book or player is updated (GDL: content.json and the player's script/stylesheet).
+   * Not used for CR books: the page builds their file list from the cached content.json,
+   * so replacing it with a newer one would leave that version's new files uncached.
+   */
+  alwaysRefetch?: string[];
+  /**
+   * Files the book can't play without. Unlike other files, a 403/404/410 for these blocks
+   * `complete`, so the book is retried instead of being marked downloaded.
+   */
+  required?: string[];
 }
 
 /**
  * Returns the URLs that still need downloading: those not already cached with an OK response
- * (left by an earlier, interrupted attempt), plus everything alwaysRefetch() matches.
+ * (left by an earlier, interrupted attempt), plus the `alwaysRefetch` ones.
  * This is what makes a retry resume instead of downloading the whole book again,
  * which matters on slow connections and small data plans.
  */
-async function urlsStillToCache(cache: Cache, urls: string[]): Promise<string[]> {
+async function urlsStillToCache(cache: Cache, urls: string[], alwaysRefetch: Set<string>): Promise<string[]> {
   const needed: string[] = [];
   for (const url of urls) {
-    if (alwaysRefetch(url)) {
+    if (alwaysRefetch.has(url)) {
       needed.push(url);
       continue;
     }
@@ -414,18 +436,22 @@ async function urlsStillToCache(cache: Cache, urls: string[]): Promise<string[]>
 
 /**
  * Caches every URL not already cached, then reports 100% with `complete: true` only if no
- * file failed for a transient reason (see PERMANENTLY_MISSING_STATUSES). The page marks the
- * book as downloaded only on `complete: true`, so a download cut short (offline, flaky
- * network, server errors) is resumed the next time the book is opened online.
+ * file failed for a transient reason and no required file is missing (see
+ * PERMANENTLY_MISSING_STATUSES). The page marks the book as downloaded only on `complete: true`,
+ * so a download cut short (offline, flaky network, server errors) is resumed the next time the
+ * book is opened online.
  */
-async function cacheBookAssets(bookData: any, bookAudioAndImageFiles: any) {
-  const bookName = bookData.bookName;
+async function cacheBookAssets(bookName: string, bookAudioAndImageFiles: string[], options: CacheBookOptions = {}) {
   const failedUrls: string[] = [];
   const missingUrls: string[] = [];
+  const required = new Set(options.required ?? []);
+  if (options.assetListIncomplete) {
+    failedUrls.push("(book's asset list could not be built)");
+  }
   try {
     const rawCache = await caches.open(bookName);
     const allUrls: string[] = Array.from(new Set<string>(bookAudioAndImageFiles));
-    const toFetch = await urlsStillToCache(rawCache, allUrls);
+    const toFetch = await urlsStillToCache(rawCache, allUrls, new Set(options.alwaysRefetch ?? []));
     const alreadyCached = allUrls.length - toFetch.length;
     if (alreadyCached > 0) {
       console.log(`Book "${bookName}": resuming, ${alreadyCached} of ${allUrls.length} file(s) already cached`);
@@ -437,13 +463,16 @@ async function cacheBookAssets(bookData: any, bookAudioAndImageFiles: any) {
       onProgress: (progress) => {
         // Report progress over the whole book, so the bar continues from where the last attempt stopped.
         const overall = ((alreadyCached + (progress / 100) * toFetch.length) / allUrls.length) * 100;
-        // The final 100% is sent below, once we know whether every file was saved.
-        if (overall < 100) {
-          postCachingProgress({ progress: Math.round(overall), bookName });
-        }
+        // The final 100% is sent below, once we know whether every file was saved, so cap at 99:
+        // a rounded 99.5+ must not reach the page as 100 without `complete`.
+        postCachingProgress({ progress: Math.min(99, Math.floor(overall)), bookName });
       },
       onItemError: (url, error) => {
-        if (error instanceof HttpStatusError && PERMANENTLY_MISSING_STATUSES.includes(error.status)) {
+        if (
+          error instanceof HttpStatusError &&
+          PERMANENTLY_MISSING_STATUSES.includes(error.status) &&
+          !required.has(url)
+        ) {
           missingUrls.push(url);
           console.warn(`Asset not found on server (HTTP ${error.status}), skipping:`, url);
         } else {

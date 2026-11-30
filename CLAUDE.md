@@ -10,7 +10,7 @@ The Curious Reader Web Player: a TypeScript/webpack web app that plays back **Cu
 
 ```bash
 webpack                 # Build App.ts + src/** into dist/app.js (production mode by default)
-npx workbox injectManifest   # Regenerate sw.js precache manifest from sw-src.js after a build
+npx workbox injectManifest   # Regenerate sw.js precache manifest from dist/sw.js (built from sw-src.ts) after a build
 live-server              # Serve the repo root (emulates a backend for local dev)
 npm run dev               # webpack && injectManifest && live-server, in one shot
 ```
@@ -45,12 +45,15 @@ This is why the built `dist/app.js`/`sw.js` must already be correct in the commi
 
 ### Offline caching contract
 
-Caching is coordinated over a single `BroadcastChannel("cr-message-channel")` shared between `App.ts` (and `GdlBookRuntime.ts` for GDL) and the service worker (`sw-src.js`, built to `sw.js` via `workbox injectManifest`):
-- App → SW: `{ command: "Cache", data: { bookData / gdlId, contentFile, basePath... } }` once the SW is `ready` and the book isn't already in `localStorage`.
-- SW → App: `{ command: "Activated" }` on SW activation (triggers a re-send of the cache request), `{ command: "CachingProgress", data: { progress } }` as assets download (drives `#progressBar` and Firebase download-progress milestones at 25/50/75/100%), `{ command: "UpdateFound" }` when a new SW version is waiting (prompts the user via `confirm()` to reload).
-- The SW never stores an error response (`!response.ok`) and sends the final 100% message only after every file is attempted, with `complete: true` only if every file was saved (`complete: false, failedCount` otherwise).
-- The page side of this (progress bar, loading screen, download flag, Firebase download milestones, Android `cachedStatus`) lives in `src/Caching/DownloadProgress.ts`, shared by `App.ts` and `GdlBookRuntime.ts`.
-- Only on `complete: true` is the book name written to `localStorage`; an incomplete download leaves it unset so the next online open retries. A retry resumes: files already cached with an OK response are skipped, except `content.json` and `.js`/`.css` files, which are always downloaded again (see `alwaysRefetch` in `sw-src.ts`). Either way, if running inside the Android container (`window.Android` bridge present), `window.Android.cachedStatus(...)` is called.
+Caching is coordinated over a single `BroadcastChannel("cr-message-channel")` shared between `App.ts` (and `GdlBookRuntime.ts` for GDL) and the service worker (`sw-src.ts`, compiled by webpack to `dist/sw.js`, then turned into `sw.js` by `workbox injectManifest`):
+- App → SW: `{ command: "Cache", data: { bookData / gdlId, contentFile, basePath... } }` once the SW is `ready`, when `needsDownload()` (`src/Caching/DownloadProgress.ts`) says so. The SW runs one download at a time; a request arriving during one is queued (latest wins), not dropped.
+- SW → App: `{ command: "CachingProgress", data: CachingProgressData }` (type in `src/Caching/messages.ts`) as files download; it drives `#progressBar` and the Firebase milestones. App updates are separate: `@curiouslearning/sw`'s `registerUpdateNotifier`/`registerServiceWorkerUpdates` use their own channel and prompt the user via `confirm()` to reload.
+- The SW never stores an error response (`!response.ok`). Progress messages are capped at 99; the final 100% message is sent once every file was attempted, with `complete` and `failedCount`.
+- `complete: true` means every file that exists on the server was saved: files missing on the server (HTTP 403/404/410, `PERMANENTLY_MISSING_STATUSES`; S3 answers 403 for missing keys) don't block it, except the `required` files (`content.json`; for GDL also the player `.js`/`.css` and the Lottie WASM). It is false when any file failed for a transient reason (network, 5xx; this includes the Lottie WASM on cdn.jsdelivr.net, so a network that blocks jsDelivr keeps GDL books from completing), or when a GDL book's `content.json` couldn't be fetched to build the file list.
+- localStorage, per book (all written in `DownloadProgress.ts`): `<bookName>` = downloaded flag, set unless `complete === false` (older SWs never send `complete`, so they keep the old behaviour). `<bookName>:verified` once a current SW reported `complete: true`. `<bookName>:loggedMilestone` = highest of 25/50/75 logged for a not-yet-downloaded book. `needsDownload()` is true when online and the book is not downloaded or isn't verified; a downloaded book is re-requested in the background (no loading screen).
+- A retry resumes: files already cached with an OK response are skipped, except a GDL book's `content.json` and player `.js`/`.css`, which are always downloaded again (`alwaysRefetch` in `sw-src.ts`). A CR book's `content.json` is not: the page builds the CR file list from the cached copy, so replacing it would leave a newer version's files uncached. Firebase milestones are logged once per book across attempts, never for a downloaded book; `download_completed` only when the book becomes downloaded.
+- Older SW versions stored error responses. The SW `fetch` handler never serves a cached error response (it goes to the network instead), and the one-time background check of books without a `:verified` key re-downloads those entries.
+- After every final message, if running inside the Android container (`window.Android` bridge present), `window.Android.cachedStatus(<downloaded flag>)` is called.
 
 ### Other notable pieces
 
