@@ -13,7 +13,10 @@ webpack                 # Build App.ts + src/** into dist/app.js (production mod
 npx workbox injectManifest   # Regenerate sw.js precache manifest from sw-src.js after a build
 live-server              # Serve the repo root (emulates a backend for local dev)
 npm run dev               # webpack && injectManifest && live-server, in one shot
+npm run update-gdl-player # Rebuild the GDL player in ../interactive-book-builder and replace every interactive-book-static/<book>/ copy
 ```
+
+The GDL player bundles (`gdlplayer.umd.js`, `my-lib-style.css`) are vendored, one copy per book — update them only with `npm run update-gdl-player`, never by hand, so every book stays on the same player. It re-applies this repo's local bundle patches and records the installed version in `interactive-book-static/gdl-player-version.json`. Treat any warning it prints as a blocker.
 
 There is no test suite, linter, or `npm run build`/`npm start` script defined in `package.json` — use the raw commands above. `npx tsc --noEmit` currently fails on unrelated `lib.dom`/`lib.webworker` duplicate-definition errors from `tsconfig.json`'s `"lib": ["es7", "dom", "webworker"]`; use `webpack` (which runs `ts-loader` per compiled file) as the real correctness check instead.
 

@@ -264,9 +264,9 @@ async function cacheGdlBookAssets(data: any) {
   assetsSet.add(basePath + "gdlplayer.umd.js");
 
   // Cache the dotlottie WASM needed for Lottie animations to work offline.
-  // The gdlplayer loads this from CDN; we must pre-cache it here.
-  const DOTLOTTIE_VERSION = "0.44.0";
-  assetsSet.add(`https://cdn.jsdelivr.net/npm/@lottiefiles/dotlottie-web@${DOTLOTTIE_VERSION}/dist/dotlottie-player.wasm`);
+  // The gdlplayer loads it from the site root; `npm run update-gdl-player` copies the
+  // version that matches the bundled runtime there.
+  assetsSet.add("/dotlottie-player.wasm");
 
   // Cache the Quicksand font expected at the root by gdlplayer.umd.js.
   // The player injects: @font-face { src: url("/Quicksand-Bold.ttf") }
