@@ -4,7 +4,17 @@ declare const self: ServiceWorkerGlobalScope & typeof globalThis & {
 };
 
 import { precacheAndRoute } from 'workbox-precaching';
-import { registerUpdateNotifier, cacheUrlsWithProgress } from '@curiouslearning/sw';
+import {
+  registerUpdateNotifier,
+  registerDownloadHandler,
+  registerCacheFirstRoute,
+  type DownloadPlan,
+} from '@curiouslearning/sw/worker';
+import type {
+  BookDownloadPayload,
+  CrBookDownloadPayload,
+  GdlBookDownloadPayload,
+} from './src/Caching/download-payload';
 
 precacheAndRoute(self.__WB_MANIFEST, {
   ignoreURLParametersMatching: [/^book/, /^cr_user_id/],
@@ -13,58 +23,62 @@ precacheAndRoute(self.__WB_MANIFEST, {
 
 registerUpdateNotifier();
 
-const channel = new BroadcastChannel("cr-message-channel");
 let version = 1.8;
 
 const AUDIO_REGEX = /\.(mp3|wav|ogg|m4a)$/i;
 const IMAGE_REGEX = /\.(png|jpe?g|webp|gif|svg|lottie)$/i;
 const ASSET_REGEX = /\.(png|jpe?g|webp|gif|svg|mp3|wav|ogg|m4a|lottie)$/i;
 
-channel.addEventListener("message", async function (event) {
-  if (event.data.command === "Cache") {
-    console.log("Caching request received in the service worker with data: ", event.data);
-    const data = event.data.data;
-
-    // Route to appropriate caching logic based on book type / prefix
-    if (data && (data.type === "gdl" || (data.bookName && data.bookName.startsWith("gdl-")))) {
-      cacheGdlBookAssets(data);
-    } else {
-      cacheTheBookJSONAndImages(data);
+// Book downloads (requested by src/Caching/DownloadProgress.ts). The package runs one
+// download at a time, verifies every response before storing it, skips files already
+// cached and verified, and reports the book complete only when nothing failed.
+registerDownloadHandler<BookDownloadPayload>({
+  download: {
+    batchSize: 5,
+    delayBetweenBatchesMs: 100,
+    // S3 answers 403 for a file that doesn't exist. A file missing on the server doesn't
+    // stop a book from being marked downloaded (unless it's required): the book then
+    // behaves offline exactly as it does online.
+    missingStatuses: [403, 404, 410],
+  },
+  resolve: (payload, bookName) =>
+    payload.type === "gdl" ? resolveGdlBook(payload, bookName) : resolveCrBook(payload, bookName),
+  onResult: (bookName, outcome) => {
+    if (outcome.status === "error") {
+      console.error(`Book "${bookName}": couldn't list its files`, outcome.error);
+      return;
     }
-  }
+    if (outcome.status !== "done") {
+      return;
+    }
+    const failed = outcome.result.items.filter((item) => item.outcome === "failed");
+    const missing = outcome.result.items.filter((item) => item.outcome === "missing");
+    if (failed.length > 0) {
+      console.warn(`Book "${bookName}" not fully cached: ${failed.length} file(s) failed`, failed);
+    }
+    if (missing.length > 0) {
+      console.warn(`Book "${bookName}" references ${missing.length} file(s) missing on the server`, missing);
+    }
+  },
 });
-
-// Install and Activate are handled automatically by workbox + registerUpdateNotifier
-
-// The manual updatefound listener is handled by registerUpdateNotifier
 
 // Force the new service worker to activate immediately
 self.addEventListener("install", (event) => {
   self.skipWaiting();
 });
 
-// Serve cached assets when offline or falling back to the network
-self.addEventListener("fetch", (event) => {
-  event.respondWith(
-    caches.match(event.request).then(function (response) {
-      if (response) {
-        return response;
-      }
-      return fetch(event.request).catch(error => {
-        console.error("Fetch failed in service worker:", error);
-        throw error;
-      });
-    })
-  );
-});
+// Serve book files from their cache, and anything else from the network. Unlike a plain
+// caches.match(), it never serves a cached error response (which older versions of this
+// worker could store in place of an image), and goes to the network for it instead.
+// Registered last: Workbox uses the first route that matches, so precached files are
+// still served by precacheAndRoute.
+registerCacheFirstRoute();
 
-let cachingInProgress = false;
-
-async function cacheTheBookJSONAndImages(data: any) {
-  console.log("Caching the book JSON and images");
-  const bookData = data.bookData;
-  const contentBasePath = `/BookContent/${bookData.bookName}/content/`;
-  const bookAudioAndImageFiles = [];
+/** List a CR book's files from the book the page parsed. */
+function resolveCrBook(payload: CrBookDownloadPayload, bookName: string): DownloadPlan {
+  const bookData = payload.bookData;
+  const contentBasePath = `/BookContent/${bookName}/content/`;
+  const bookAudioAndImageFiles: string[] = [];
 
   for (let i = 0; i < bookData.pages.length; i++) {
     const page = bookData.pages[i];
@@ -86,18 +100,11 @@ async function cacheTheBookJSONAndImages(data: any) {
     }
   }
 
-  bookAudioAndImageFiles.push(data.contentFile);
+  bookAudioAndImageFiles.push(payload.contentFile);
 
-  console.log("Book audio files: ", bookAudioAndImageFiles);
-
-  if (!cachingInProgress) {
-    cachingInProgress = true;
-    try {
-      await cacheBookAssets(bookData, bookAudioAndImageFiles);
-    } finally {
-      cachingInProgress = false;
-    }
-  }
+  // content.json isn't refetched: the page built this list from the copy it has, so
+  // replacing it with a newer one would leave that version's new files uncached.
+  return { cacheName: bookName, urls: bookAudioAndImageFiles, required: [payload.contentFile] };
 }
 
 /**
@@ -244,49 +251,62 @@ function collectAssetsFromJson(node: any, assets: any, basePath: any) {
 }
 
 /**
- * Build and cache the asset list for a GDL book.
- * Expects data: { bookName, gdlId, basePath, contentFile, ... }
+ * Read a GDL book's content.json. A refresh asks the network first; otherwise the copy
+ * cached by an earlier download is used, so checking a downloaded book costs no request.
+ * Either way it falls back to the other source. Returns null if neither has it.
  */
-async function cacheGdlBookAssets(data: any) {
-  console.log("Caching GDL book assets");
+async function readGdlContentJson(contentFile: string, bookName: string, refresh: boolean): Promise<any> {
+  const fromNetwork = async () => {
+    const response = await fetch(contentFile);
+    if (!response.ok) {
+      throw new Error("HTTP " + response.status);
+    }
+    return response.json();
+  };
+  const fromCache = async () => {
+    const response = await (await caches.open(bookName)).match(contentFile);
+    if (!response || !response.ok) {
+      throw new Error("not cached");
+    }
+    return response.json();
+  };
+  const [first, second] = refresh ? [fromNetwork, fromCache] : [fromCache, fromNetwork];
+  try {
+    return await first();
+  } catch {
+    try {
+      return await second();
+    } catch (error) {
+      console.log("Couldn't read GDL content.json", contentFile, error);
+      return null;
+    }
+  }
+}
 
-  const bookName = data.bookName || data.gdlId;
-  const basePath = data.basePath || "/";
-  const contentFile = data.contentFile;
+/** List a GDL book's files from its content.json. */
+async function resolveGdlBook(payload: GdlBookDownloadPayload, bookName: string): Promise<DownloadPlan> {
+  const { basePath, contentFile, refresh } = payload;
 
   const assetsSet = new Set<string>();
 
   // Always cache the core GDL assets
-  if (contentFile) {
-    assetsSet.add(contentFile);
-  }
-  assetsSet.add(basePath + "my-lib-style.css");
-  assetsSet.add(basePath + "gdlplayer.umd.js");
+  const playerFiles = [contentFile, basePath + "my-lib-style.css", basePath + "gdlplayer.umd.js"];
+  playerFiles.forEach((file) => assetsSet.add(file));
 
   // Cache the dotlottie WASM needed for Lottie animations to work offline.
   // The gdlplayer loads it from the site root; `npm run update-gdl-player` copies the
   // version that matches the bundled runtime there.
-  assetsSet.add("/dotlottie-player.wasm");
+  const lottieWasmUrl = "/dotlottie-player.wasm";
+  assetsSet.add(lottieWasmUrl);
 
   // Cache the Quicksand font expected at the root by gdlplayer.umd.js.
   // The player injects: @font-face { src: url("/Quicksand-Bold.ttf") }
   assetsSet.add("/Quicksand-Bold.ttf");
 
-  // Try to fetch and inspect the GDL content.json for additional assets
-  if (contentFile) {
-    try {
-      const response = await fetch(contentFile);
-      if (response.ok) {
-        const json = await response.json();
-        console.log("Parsing GDL content.json for assets...");
-        collectAssetsFromJson(json, assetsSet, basePath);
-        console.log("Found " + assetsSet.size + " total assets after parsing content.json");
-      } else {
-        console.log("Failed to fetch GDL content.json", response.status);
-      }
-    } catch (error) {
-      console.log("Error while fetching GDL content.json", error);
-    }
+  const json = await readGdlContentJson(contentFile, bookName, refresh);
+  if (json) {
+    collectAssetsFromJson(json, assetsSet, basePath);
+    console.log("Found " + assetsSet.size + " total assets after parsing content.json");
   }
 
   // Filter out invalid paths and deduplicate by normalizing to correct structure
@@ -318,41 +338,12 @@ async function cacheGdlBookAssets(data: any) {
     }
   }
 
-  const assetArray = Array.from(validAssets);
-
-  console.log("GDL assets to cache (" + assetArray.length + " total, filtered from " + assetsSet.size + "): ", assetArray);
-
-  if (!cachingInProgress) {
-    cachingInProgress = true;
-    try {
-      await cacheBookAssets({ bookName: bookName }, assetArray);
-    } finally {
-      cachingInProgress = false;
-    }
-  }
-}
-
-async function cacheBookAssets(bookData: any, bookAudioAndImageFiles: any) {
-  try {
-    const cache = await caches.open(bookData.bookName);
-    await cacheUrlsWithProgress(cache, bookAudioAndImageFiles, {
-      batchSize: 5,
-      delayBetweenBatchesMs: 100,
-      onProgress: async (progress) => {
-        const clients = await self.clients.matchAll();
-        if (clients.length > 0) {
-          channel.postMessage({
-            command: "CachingProgress",
-            data: { progress: Math.round(progress), bookName: bookData.bookName },
-          });
-        }
-      },
-      onItemError: (url, error) => {
-        // Optional: log at a low level for debugging, but don't treat as a hard error.
-        console.log("Skipping missing or unreachable asset:", url, error);
-      }
-    });
-  } catch (error) {
-    console.error("Unhandled error in cacheBookAssets:", error);
-  }
+  return {
+    cacheName: bookName,
+    urls: Array.from(validAssets),
+    required: [...playerFiles, lottieWasmUrl],
+    alwaysRefetch: refresh ? playerFiles : [],
+    // Without content.json there's no list of the book's images and audio.
+    listIncomplete: !json,
+  };
 }

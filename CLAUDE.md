@@ -48,10 +48,12 @@ This is why the built `dist/app.js`/`sw.js` must already be correct in the commi
 
 ### Offline caching contract
 
-Caching is coordinated over a single `BroadcastChannel("cr-message-channel")` shared between `App.ts` (and `GdlBookRuntime.ts` for GDL) and the service worker (`sw-src.js`, built to `sw.js` via `workbox injectManifest`):
-- App → SW: `{ command: "Cache", data: { bookData / gdlId, contentFile, basePath... } }` once the SW is `ready` and the book isn't already in `localStorage`.
-- SW → App: `{ command: "Activated" }` on SW activation (triggers a re-send of the cache request), `{ command: "CachingProgress", data: { progress } }` as assets download (drives `#progressBar` and Firebase download-progress milestones at 25/50/75/100%), `{ command: "UpdateFound" }` when a new SW version is waiting (prompts the user via `confirm()` to reload).
-- Once caching hits 100%, the book name is written to `localStorage` and, if running inside the Android container (`window.Android` bridge present), `window.Android.cachedStatus(...)` is called.
+Book downloads use the download protocol from `@curiouslearning/sw` 1.1+ (`/worker` and `/client` subpaths), on the package's default channel:
+- Page → SW: `downloadBook()` in `src/Caching/DownloadProgress.ts` (called from `App.ts` for CR books and `GdlBookRuntime.ts` for GDL books) sends `requestDownload({ key: bookName, payload })` on every online open. The payload type is in `src/Caching/download-payload.ts`. A book not downloaded yet shows the loading screen; a downloaded one is checked in the background, which costs no network requests when every file is already cached.
+- SW: `registerDownloadHandler` in `sw-src.ts` calls `resolveCrBook`/`resolveGdlBook` to list the book's files, then downloads them into a cache named after the book. It verifies every response before storing it, skips files already cached and verified, runs one download at a time, and treats 403/404/410 as missing on the server (not blocking completion unless the file is `required`). `registerCacheFirstRoute` serves book files from Cache Storage and never serves a cached error response.
+- SW → Page: progress drives `#progressBar` and the Firebase milestones (25/50/75, each logged once per book across attempts). The result hides the loading screen; only a `complete` result writes the book name to `localStorage` (plus `download_completed` on a first download). `window.Android.cachedStatus(...)` is called after every result.
+- GDL books record the player they were downloaded with in `localStorage["<book>:gdlPlayer"]` (from `interactive-book-static/gdl-player-version.json`). When the vendored player changes, the next online open re-downloads `content.json`, `gdlplayer.umd.js` and `my-lib-style.css`, since cache-first would otherwise keep the old player.
+- The update prompt uses the package's `registerUpdateNotifier`/`registerServiceWorkerUpdates` on its own channel.
 
 ### Other notable pieces
 

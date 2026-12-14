@@ -1,18 +1,30 @@
-import { registerServiceWorkerUpdates } from "@curiouslearning/sw";
-import { handleLoadingMessage, firebaseAnalyticsManager, appName, appVersion, readLanguageDataFromCacheAndNotifyAndroidApp } from "../../App";
-import { campaignId, campaignSource, crUserId } from "../common";
-
-const gdlBroadcastChannel = new BroadcastChannel("cr-message-channel");
+import { registerServiceWorkerUpdates } from "@curiouslearning/sw/client";
+import { FirebaseAnalyticsManager } from "../Analytics/Firebase/FirebaseManager";
+import {
+  downloadBook,
+  readLanguageDataFromCacheAndNotifyAndroidApp,
+  willDownloadInForeground,
+} from "../Caching/DownloadProgress";
+import { appName, appVersion, campaignId, campaignSource, crUserId } from "../common";
+import gdlPlayerVersion from "../../interactive-book-static/gdl-player-version.json";
 
 /**
- * Register the service worker and trigger GDL book caching in the background.
- * Runs fire-and-forget — never blocks the main book initialization flow.
- * Uses a 1.5s timeout on navigator.serviceWorker.ready to avoid hanging on
- * Android WebViews where the SW can take indefinitely to activate.
+ * Identifies the vendored player (written by `npm run update-gdl-player`). A downloaded book
+ * records the player it was downloaded with, and is refreshed once when the player changes.
+ */
+const GDL_PLAYER_ID = `${gdlPlayerVersion.gdlPlayerCore}+${gdlPlayerVersion.builderCommit}`;
+
+function downloadedPlayerKey(bookName: string): string {
+  return bookName + ":gdlPlayer";
+}
+
+/**
+ * Register the service worker and download (or check) the GDL book in the background.
+ * Runs fire-and-forget — never blocks the main book initialization flow, since waiting
+ * for an active service worker can take indefinitely in some Android WebViews.
  */
 async function registerServiceWorkerForGdl(config: {
   bookName: string;
-  gdlId: string;
   basePath: string;
   contentFile: string;
 }) {
@@ -26,26 +38,17 @@ async function registerServiceWorkerForGdl(config: {
       mode: 'confirm',
     });
 
-    // Race against a 1.5s timeout — navigator.serviceWorker.ready can hang
-    // indefinitely inside Android WebViews when offline or during SW activation.
-    await Promise.race([
-      navigator.serviceWorker.ready,
-      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-    ]);
-
-    if (localStorage.getItem(config.bookName) == null && navigator.onLine) {
-      console.log("GDL: Starting asset caching for " + config.bookName);
-      gdlBroadcastChannel.postMessage({
-        command: "Cache",
-        data: {
-          type: "gdl",
-          bookName: config.bookName,
-          gdlId: config.gdlId,
-          basePath: config.basePath,
-          contentFile: config.contentFile,
-        },
-      });
-    }
+    const playerKey = downloadedPlayerKey(config.bookName);
+    downloadBook(
+      config.bookName,
+      {
+        type: "gdl",
+        basePath: config.basePath,
+        contentFile: config.contentFile,
+        refresh: localStorage.getItem(playerKey) !== GDL_PLAYER_ID,
+      },
+      () => localStorage.setItem(playerKey, GDL_PLAYER_ID)
+    );
   } catch (error) {
     console.log("Error registering service worker for GDL:", error);
   }
@@ -337,18 +340,17 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
     console.error("Error during GDL Android bridge calls:", error);
   }
 
-  // Only show the loading screen if we're actually about to cache this book now.
-  // If it's already cached, or we're offline with nothing to cache, no "CachingProgress"
-  // event will ever arrive to dismiss it, so hide it immediately in those cases instead.
-  const isCached = localStorage.getItem(bookName) !== null;
-  const willCacheNow = !isCached && navigator.onLine;
+  // Only show the loading screen if we're actually about to download this book now.
+  // If it's already downloaded (it's then only checked in the background), or we're offline,
+  // no download result will arrive to dismiss it, so hide it immediately instead.
+  const willCacheNow = willDownloadInForeground(bookName);
   if (loadingScreen) {
     loadingScreen.style.display = willCacheNow ? "flex" : "none";
   }
 
   try {
     // Log session start
-    firebaseAnalyticsManager.logSessionStartWithPayload({
+    FirebaseAnalyticsManager.getInstance().logSessionStartWithPayload({
       app: appName,
       version: appVersion,
       cr_user_id: crUserId,
@@ -363,19 +365,10 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
   const basePath = `/interactive-book-static/${gdlId}/`;
   const contentFile = `${basePath}content.json`;
 
-  // Kick off SW caching in the BACKGROUND — do NOT await this.
+  // Kick off the download in the BACKGROUND — do NOT await this.
   // Awaiting SW registration/ready can hang indefinitely on Android WebViews.
-  registerServiceWorkerForGdl({ bookName, gdlId, basePath, contentFile });
-
-  // Set up progress listener BEFORE caching messages arrive.
-  // handleLoadingMessage hides the loading screen once progress hits 100%.
-  gdlBroadcastChannel.onmessage = (event) => {
-    console.log(event.data.command);
-    if (event.data.command == "CachingProgress") {
-      const progressValue = parseInt(event.data.data.progress);
-      handleLoadingMessage(event, progressValue);
-    }
-  };
+  // downloadBook hides the loading screen once the download's result arrives.
+  registerServiceWorkerForGdl({ bookName, basePath, contentFile });
 
   // Load CSS dynamically
   const link = document.createElement("link");
@@ -410,7 +403,7 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
     }
 
     // If we're actively caching this book, leave the loading screen up — it's dismissed
-    // by handleLoadingMessage once caching progress hits 100%. Otherwise (already cached,
+    // by downloadBook once the download's result arrives. Otherwise (already cached,
     // or offline with nothing to cache) there's no progress event coming, so hide it now.
     if (!willCacheNow) {
       const currentLoading = document.getElementById("loadingScreen");
