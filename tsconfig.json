@@ -2,6 +2,7 @@
   "compilerOptions": {
     "module": "esnext",
     "esModuleInterop": true,
+    "resolveJsonModule": true,
     "target": "es2017",
 		"lib": ["es7", "dom", "webworker"],
     "moduleResolution": "node",

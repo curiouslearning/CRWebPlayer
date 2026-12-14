@@ -1,12 +1,13 @@
 {
   "dependencies": {
-    "@curiouslearning/sw": "^1.0.0",
+    "@curiouslearning/sw": "^1.1.0",
     "firebase": "^10.8.0"
   },
   "scripts": {
     "build": "webpack && npx workbox injectManifest",
     "injectManifest": "npx workbox injectManifest",
-    "dev": "webpack && npx workbox injectManifest && npx live-server --no-browser"
+    "dev": "webpack && npx workbox injectManifest && npx live-server --no-browser",
+    "update-gdl-player": "node scripts/update-gdl-player.mjs"
   },
   "devDependencies": {
     "@splidejs/splide": "^4.1.4",
