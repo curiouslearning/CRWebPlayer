@@ -1,18 +1,30 @@
-import { registerServiceWorkerUpdates } from "@curiouslearning/sw";
-import { handleLoadingMessage, firebaseAnalyticsManager, appName, appVersion, readLanguageDataFromCacheAndNotifyAndroidApp } from "../../App";
-import { campaignId, campaignSource, crUserId } from "../common";
-
-const gdlBroadcastChannel = new BroadcastChannel("cr-message-channel");
+import { registerServiceWorkerUpdates } from "@curiouslearning/sw/client";
+import { FirebaseAnalyticsManager } from "../Analytics/Firebase/FirebaseManager";
+import {
+  downloadBook,
+  readLanguageDataFromCacheAndNotifyAndroidApp,
+  willDownloadInForeground,
+} from "../Caching/DownloadProgress";
+import { appName, appVersion, campaignId, campaignSource, crUserId } from "../common";
+import gdlPlayerVersion from "../../interactive-book-static/gdl-player-version.json";
 
 /**
- * Register the service worker and trigger GDL book caching in the background.
- * Runs fire-and-forget — never blocks the main book initialization flow.
- * Uses a 1.5s timeout on navigator.serviceWorker.ready to avoid hanging on
- * Android WebViews where the SW can take indefinitely to activate.
+ * Identifies the vendored player (written by `npm run update-gdl-player`). A downloaded book
+ * records the player it was downloaded with, and is refreshed once when the player changes.
+ */
+const GDL_PLAYER_ID = `${gdlPlayerVersion.gdlPlayerCore}+${gdlPlayerVersion.builderCommit}`;
+
+function downloadedPlayerKey(bookName: string): string {
+  return bookName + ":gdlPlayer";
+}
+
+/**
+ * Register the service worker and download (or check) the GDL book in the background.
+ * Runs fire-and-forget — never blocks the main book initialization flow, since waiting
+ * for an active service worker can take indefinitely in some Android WebViews.
  */
 async function registerServiceWorkerForGdl(config: {
   bookName: string;
-  gdlId: string;
   basePath: string;
   contentFile: string;
 }) {
@@ -26,26 +38,17 @@ async function registerServiceWorkerForGdl(config: {
       mode: 'confirm',
     });
 
-    // Race against a 1.5s timeout — navigator.serviceWorker.ready can hang
-    // indefinitely inside Android WebViews when offline or during SW activation.
-    await Promise.race([
-      navigator.serviceWorker.ready,
-      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-    ]);
-
-    if (localStorage.getItem(config.bookName) == null && navigator.onLine) {
-      console.log("GDL: Starting asset caching for " + config.bookName);
-      gdlBroadcastChannel.postMessage({
-        command: "Cache",
-        data: {
-          type: "gdl",
-          bookName: config.bookName,
-          gdlId: config.gdlId,
-          basePath: config.basePath,
-          contentFile: config.contentFile,
-        },
-      });
-    }
+    const playerKey = downloadedPlayerKey(config.bookName);
+    downloadBook(
+      config.bookName,
+      {
+        type: "gdl",
+        basePath: config.basePath,
+        contentFile: config.contentFile,
+        refresh: localStorage.getItem(playerKey) !== GDL_PLAYER_ID,
+      },
+      () => localStorage.setItem(playerKey, GDL_PLAYER_ID)
+    );
   } catch (error) {
     console.log("Error registering service worker for GDL:", error);
   }
@@ -232,12 +235,7 @@ function stopGdlAudioOnPageChange(player: Element): void {
   const attach = () => {
     const swiper = (shadowRoot.querySelector(".swiper") as any)?.swiper;
     if (swiper && typeof swiper.on === "function") {
-      swiper.on("slideChange", () => {
-        // Read by the patched page autoplay timer (see patchGdlPlayerStaleAutoplay).
-        const win = window as any;
-        win.__crGdlPageChanges = (win.__crGdlPageChanges || 0) + 1;
-        stopCurrentGdlAudio();
-      });
+      swiper.on("slideChange", stopCurrentGdlAudio);
       return;
     }
     if (++attempts < 150) {
@@ -253,10 +251,7 @@ function stopGdlAudioOnPageChange(player: Element): void {
  * The gdl-player never listens for the page being hidden, so narration (and word audio)
  * keeps playing after the user sends the container app to the background or switches
  * tabs. We stop whatever GDL audio is playing as soon as the page is hidden, the same way
- * a page change does (see `stopCurrentGdlAudio`). The page-change counter is also bumped
- * so a narration autoplay timer still pending from a just-turned page (see
- * `patchGdlPlayerStaleAutoplay`) can't start audio while the app is in the background.
- * Guarded to run once regardless of how many GDL books load in this session.
+ * a page change does (see `stopCurrentGdlAudio`). Guarded to run once regardless of how many GDL books load in this session.
  */
 function stopGdlAudioWhenHidden(): void {
   const win = window as any;
@@ -265,17 +260,13 @@ function stopGdlAudioWhenHidden(): void {
   }
   win.__crGdlHiddenListenerAdded = true;
 
-  const stopForHiddenPage = () => {
-    win.__crGdlPageChanges = (win.__crGdlPageChanges || 0) + 1;
-    stopCurrentGdlAudio();
-  };
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
-      stopForHiddenPage();
+      stopCurrentGdlAudio();
     }
   });
   // Some WebViews/iOS Safari fire `pagehide` without a preceding `visibilitychange`.
-  window.addEventListener("pagehide", stopForHiddenPage);
+  window.addEventListener("pagehide", stopCurrentGdlAudio);
 }
 
 /**
@@ -306,123 +297,6 @@ function patchGlobalAudioConstructorForSingleGdlPlayback(): void {
   }
   PatchedAudio.prototype = NativeAudio.prototype;
   win.Audio = PatchedAudio;
-}
-
-/**
- * The dotlottie-web runtime bundled into gdlplayer.umd.js decides whether a Lottie may
- * start animating with an "is this canvas on screen" check that requires the canvas's
- * bounding box to be *entirely* inside the window. When `play()` is called on a canvas
- * that is only partly visible (e.g. a large Lottie that bleeds past the top/side of the
- * page, which is common on small phone screens), it freezes the animation instead. Its
- * IntersectionObserver would normally unfreeze it once the canvas scrolls into view, but
- * that observer only fires on a *change* in visibility — a canvas that was already partly
- * visible never triggers it again, so the Lottie stays stuck on its first frame forever.
- *
- * The player's word-timed Lottie effects hit this every time: they call `play()` and
- * immediately flip their React `play` state back to false in the same tick, so the
- * render config never switches `freezeOnOffscreen` off and the frozen state is final.
- *
- * We can't fix the vendored bundle at its source, so we rewrite that one helper to treat
- * "any part of the canvas overlaps the viewport" as on-screen. Canvases that are fully
- * off-screen (e.g. mid page-swipe) still freeze, and are unfrozen by the observer once
- * they slide in.
- */
-const GDL_FULLY_IN_VIEWPORT_CHECK =
-  /function ([A-Za-z_$][\w$]*)\(e\)\{let t=e\.getBoundingClientRect\(\);return t\.top>=0&&t\.left>=0&&t\.bottom<=\(window\.innerHeight\|\|document\.documentElement\.clientHeight\)&&t\.right<=\(window\.innerWidth\|\|document\.documentElement\.clientWidth\)\}/;
-
-function patchGdlPlayerLottieVisibilityCheck(source: string): string {
-  if (!GDL_FULLY_IN_VIEWPORT_CHECK.test(source)) {
-    console.warn("GDL: Lottie visibility check not found in gdl-player bundle; leaving it unpatched");
-    return source;
-  }
-  return source.replace(
-    GDL_FULLY_IN_VIEWPORT_CHECK,
-    (_match, name) =>
-      `function ${name}(e){let t=e.getBoundingClientRect();return t.bottom>0&&t.right>0&&t.top<(window.innerHeight||document.documentElement.clientHeight)&&t.left<(window.innerWidth||document.documentElement.clientWidth)}`
-  );
-}
-
-/**
- * The gdl-player's page component renders its narration play button unconditionally, so
- * illustration-only pages (no `audio` entry and no words — e.g. Colours pages 2, 4, 6, 8,
- * 10 and 13) still show a play button that does nothing when pressed (narration only
- * starts when the page has an `audio.pageAudio.path`).
- *
- * We rewrite the button so it is only rendered when the page has narration audio. The
- * page component destructures the page's audio as `{…audio:<name>,background:…}=e` shortly
- * before rendering the button (`<jsx>.jsx("button",{disabled:!0===…`); group 2 captures
- * that audio variable name, which differs between bundle builds.
- */
-const GDL_PAGE_PLAY_BUTTON =
-  /(\{(?:_id:[\w$]+,)?audio:([\w$]+),background:[\s\S]{0,3000}?)([\w$]+\.jsx\("button",\{disabled:!0===)/;
-
-function patchGdlPlayerPlayButtonWithoutAudio(source: string): string {
-  if (!GDL_PAGE_PLAY_BUTTON.test(source)) {
-    console.warn("GDL: Page play button not found in gdl-player bundle; leaving it unpatched");
-    return source;
-  }
-  return source.replace(
-    GDL_PAGE_PLAY_BUTTON,
-    (_match, before, audio, button) => `${before}${audio}?.pageAudio?.path&&${button}`
-  );
-}
-
-/**
- * The gdl-player's page component auto-plays narration from an effect that schedules
- * `setTimeout(play, 750)` once the page becomes active, but never returns a cleanup to
- * cancel it. Swiping past a page in under 750ms leaves that timer pending, and it later
- * starts the skipped page's narration while the reader is already elsewhere — after
- * `stopGdlAudioOnPageChange` has already run, and with nothing to replace it if the page
- * they landed on has no narration of its own.
- *
- * We rewrite the effect to return a cleanup that clears its timer. React runs it when the
- * page stops being active (and when a play-button press starts narration first, which
- * also stops the autoplay from restarting it a second time).
- *
- * React only runs that cleanup after it re-renders for the page change, so a timer that
- * comes due in between (seen when the main thread is busy or timers are throttled) would
- * still fire. The timer therefore also records the page-change count from
- * `stopGdlAudioOnPageChange` (bumped synchronously on every slide change) and only plays
- * if no page change has happened since it was scheduled.
- */
-const GDL_PAGE_AUTOPLAY_EFFECT =
-  /([\w$]+\.useEffect\(\(\(\)=>\{)([\w$]+&&null===[\w$]+&&[\w$]+&&[\w$]+)&&setTimeout\(\(\(\)=>\{([\w$]+)\(\)\}\),750\)\}\)/;
-
-function patchGdlPlayerStaleAutoplay(source: string): string {
-  if (!GDL_PAGE_AUTOPLAY_EFFECT.test(source)) {
-    console.warn("GDL: Page narration autoplay effect not found in gdl-player bundle; leaving it unpatched");
-    return source;
-  }
-  return source.replace(
-    GDL_PAGE_AUTOPLAY_EFFECT,
-    (_match, effectStart, condition, play) =>
-      `${effectStart}if(${condition}){const crPageChanges=window.__crGdlPageChanges;const crAutoplayTimer=setTimeout((()=>{crPageChanges===window.__crGdlPageChanges&&${play}()}),750);return()=>clearTimeout(crAutoplayTimer)}})`
-  );
-}
-
-/**
- * Resolve the URL to load the gdl-player bundle from: a Blob URL of the patched source
- * (see `patchGdlPlayerLottieVisibilityCheck`, `patchGdlPlayerPlayButtonWithoutAudio` and
- * `patchGdlPlayerStaleAutoplay`),
- * or the original URL if fetching it fails so the book still loads, just without the
- * fixes. The fetch goes through the service worker like any other request, so this
- * works offline once the book is cached.
- */
-async function resolveGdlPlayerScriptUrl(scriptUrl: string): Promise<{ url: string; isBlob: boolean }> {
-  try {
-    const response = await fetch(scriptUrl);
-    if (!response.ok) {
-      throw new Error("HTTP " + response.status);
-    }
-    const patchedSource = patchGdlPlayerStaleAutoplay(
-      patchGdlPlayerPlayButtonWithoutAudio(patchGdlPlayerLottieVisibilityCheck(await response.text()))
-    );
-    const blob = new Blob([patchedSource], { type: "text/javascript" });
-    return { url: URL.createObjectURL(blob), isBlob: true };
-  } catch (error) {
-    console.error("GDL: Failed to fetch gdl-player bundle for patching, loading it unpatched:", error);
-    return { url: scriptUrl, isBlob: false };
-  }
 }
 
 /**
@@ -466,18 +340,17 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
     console.error("Error during GDL Android bridge calls:", error);
   }
 
-  // Only show the loading screen if we're actually about to cache this book now.
-  // If it's already cached, or we're offline with nothing to cache, no "CachingProgress"
-  // event will ever arrive to dismiss it, so hide it immediately in those cases instead.
-  const isCached = localStorage.getItem(bookName) !== null;
-  const willCacheNow = !isCached && navigator.onLine;
+  // Only show the loading screen if we're actually about to download this book now.
+  // If it's already downloaded (it's then only checked in the background), or we're offline,
+  // no download result will arrive to dismiss it, so hide it immediately instead.
+  const willCacheNow = willDownloadInForeground(bookName);
   if (loadingScreen) {
     loadingScreen.style.display = willCacheNow ? "flex" : "none";
   }
 
   try {
     // Log session start
-    firebaseAnalyticsManager.logSessionStartWithPayload({
+    FirebaseAnalyticsManager.getInstance().logSessionStartWithPayload({
       app: appName,
       version: appVersion,
       cr_user_id: crUserId,
@@ -492,19 +365,10 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
   const basePath = `/interactive-book-static/${gdlId}/`;
   const contentFile = `${basePath}content.json`;
 
-  // Kick off SW caching in the BACKGROUND — do NOT await this.
+  // Kick off the download in the BACKGROUND — do NOT await this.
   // Awaiting SW registration/ready can hang indefinitely on Android WebViews.
-  registerServiceWorkerForGdl({ bookName, gdlId, basePath, contentFile });
-
-  // Set up progress listener BEFORE caching messages arrive.
-  // handleLoadingMessage hides the loading screen once progress hits 100%.
-  gdlBroadcastChannel.onmessage = (event) => {
-    console.log(event.data.command);
-    if (event.data.command == "CachingProgress") {
-      const progressValue = parseInt(event.data.data.progress);
-      handleLoadingMessage(event, progressValue);
-    }
-  };
+  // downloadBook hides the loading screen once the download's result arrives.
+  registerServiceWorkerForGdl({ bookName, basePath, contentFile });
 
   // Load CSS dynamically
   const link = document.createElement("link");
@@ -512,16 +376,11 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
   link.href = `${basePath}my-lib-style.css`;
   document.head.appendChild(link);
 
-  // Load UMD JS dynamically (patched — see patchGdlPlayerLottieVisibilityCheck)
-  const scriptSource = await resolveGdlPlayerScriptUrl(`${basePath}gdlplayer.umd.js`);
+  // Load UMD JS dynamically
   const script = document.createElement("script");
-  script.src = scriptSource.url;
+  script.src = `${basePath}gdlplayer.umd.js`;
 
   script.onload = () => {
-    if (scriptSource.isBlob) {
-      URL.revokeObjectURL(scriptSource.url);
-    }
-
     // Ensure gdl-player element exists
     let player = document.querySelector("gdl-player");
     if (!player) {
@@ -544,7 +403,7 @@ export async function initializeGdlBook(bookName: string): Promise<void> {
     }
 
     // If we're actively caching this book, leave the loading screen up — it's dismissed
-    // by handleLoadingMessage once caching progress hits 100%. Otherwise (already cached,
+    // by downloadBook once the download's result arrives. Otherwise (already cached,
     // or offline with nothing to cache) there's no progress event coming, so hide it now.
     if (!willCacheNow) {
       const currentLoading = document.getElementById("loadingScreen");
